@@ -1,0 +1,422 @@
+---
+title: "Untitled"
+output:
+  html_document: default
+  pdf_document: default
+date: "2026-12-01"
+---
+```{r veri_hazirlama, message=FALSE, warning=FALSE}
+# Gerekli paketleri kur ve yükle (ilk çalıştırmada 15-20 sn sürebilir)
+if (!require("palmerpenguins")) install.packages("palmerpenguins")
+if (!require("dplyr")) install.packages("dplyr")
+if (!require("haven")) install.packages("haven")
+
+library(palmerpenguins)
+library(dplyr)
+library(haven)
+
+# Ham veriden 3 kategorik + 6 nicel değişkeni seç ve eksik gözlemleri çıkar
+df <- penguins_raw %>%
+  select(
+    Species,
+    Island,
+    Sex,
+    Culmen_Length_mm = `Culmen Length (mm)`,
+    Culmen_Depth_mm = `Culmen Depth (mm)`,
+    Flipper_Length_mm = `Flipper Length (mm)`,
+    Body_Mass_g = `Body Mass (g)`,
+    Delta_15_N = `Delta 15 N (o/oo)`,
+    Delta_13_C = `Delta 13 C (o/oo)`
+  ) %>%
+  na.omit() %>%
+  mutate(
+    # Uzun tür isimlerini grafik ve tablolarda düzgün görünmesi için kısalt
+    Species = case_when(
+      grepl("Adelie", Species) ~ "Adelie",
+      grepl("Chinstrap", Species) ~ "Chinstrap",
+      grepl("Gentoo", Species) ~ "Gentoo"
+    ),
+    Species = as.factor(Species),
+    Island = as.factor(Island),
+    Sex = as.factor(Sex)
+  )
+
+# Kontrol: Gözlem ve değişken sayısı
+dim(df)
+summary(df)
+
+# Python (.csv) ve SPSS (.sav) için tek ortak veri setini kaydet
+write.csv(df, "penguins_clean.csv", row.names = FALSE)
+write_sav(df, "penguins_clean.sav")
+```
+## 1. Veri Keşfi, Kayıp Gözlem ve Korelasyon Analizi
+
+```{r kesifsel_analiz, message=FALSE, warning=FALSE}
+if (!require("VIM")) install.packages("VIM")
+if (!require("ggplot2")) install.packages("ggplot2")
+if (!require("corrplot")) install.packages("corrplot")
+
+library(VIM)
+library(ggplot2)
+library(corrplot)
+
+# 1. Kayıp gözlem görselleştirmesi (Temizlenmiş veri seti: 324 gözlem, 0 kayıp)
+aggr(df, col = c("purple", "yellow"), numbers = TRUE, sortVars = TRUE,
+     labels = names(df), cex.axis = 0.7, gap = 3,
+     ylab = c("Missing Ratio", "Missing Pattern"))
+
+# 2. Nicel değişkenler arası korelasyon matrisi
+nicel_df <- df[, 4:9]
+cor_mat <- cor(nicel_df)
+round(cor_mat, 3)
+
+corrplot(cor_mat, method = "circle", type = "upper", 
+         tl.col = "black", tl.srt = 45, addCoef.col = "black", number.cex = 0.75)
+
+# 3. Bubble Plot (Yüzgeç Uzunluğu, Vücut Kütlesi ve Gaga Uzunluğu etkileşimi)
+ggplot(df, aes(x = Flipper_Length_mm, y = Body_Mass_g, size = Culmen_Length_mm, color = Species)) +
+  geom_point(alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Penguen Türlerine Göre Fiziksel Ölçümlerin Etkileşimi",
+       x = "Yüzgeç Uzunluğu (mm)", y = "Vücut Kütlesi (g)", size = "Gaga Uzunluğu (mm)")
+```
+## 2. MANOVA (Çok Değişkenli Varyans Analizi)
+
+```{r manova_analizi, message=FALSE, warning=FALSE}
+library(heplots)
+library(rstatix)
+
+# 1. Tek Degiskenli Normallik (n = 324 > 50 icin Kolmogorov-Smirnov)
+ks_sonuclar <- lapply(df[, 4:9], function(x) {
+  ks.test(x, "pnorm", mean = mean(x), sd = sd(x))
+})
+ks_sonuclar
+
+# Cok Degiskenli Normallik (Mardia Carpiklik & Basiklik - Ek paketsiz)
+X <- scale(df[, 4:9], center = TRUE, scale = FALSE)
+S_inv <- solve(cov(df[, 4:9]))
+D <- X %*% S_inv %*% t(X)
+n <- nrow(X); p <- ncol(X)
+b1p <- sum(D^3) / (n^2)
+b2p <- sum(diag(D)^2) / n
+kappa_skew <- n * b1p / 6
+p_skew <- 1 - pchisq(kappa_skew, df = p * (p + 1) * (p + 2) / 6)
+z_kurt <- (b2p - p * (p + 2)) / sqrt(8 * p * (p + 2) / n)
+p_kurt <- 2 * (1 - pnorm(abs(z_kurt)))
+cat("Mardia Carpiklik p-degeri:", p_skew, "\nMardia Basiklik p-degeri:", p_kurt, "\n")
+
+# 2. Varyans-Kovaryans Matrislerinin Esitligi (Box's M Testi)
+box_tek <- boxM(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                      Body_Mass_g, Delta_15_N, Delta_13_C) ~ Species, data = df)
+box_tek
+
+# 3. Tek Yonlu MANOVA (Species)
+manova_tek <- manova(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                           Body_Mass_g, Delta_15_N, Delta_13_C) ~ Species, data = df)
+
+summary(manova_tek, test = "Wilks")
+summary(manova_tek, test = "Pillai")
+summary(manova_tek, test = "Hotelling-Lawley")
+summary(manova_tek, test = "Roy")
+
+# Tek degiskenli ANOVA sonuclari
+summary.aov(manova_tek)
+
+# 4. Levene Varyans Homojenligi Testi ve Post-Hoc Karsilastirmalar
+df %>% levene_test(Culmen_Length_mm ~ Species)
+df %>% levene_test(Culmen_Depth_mm ~ Species)
+df %>% levene_test(Flipper_Length_mm ~ Species)
+df %>% levene_test(Body_Mass_g ~ Species)
+df %>% levene_test(Delta_15_N ~ Species)
+df %>% levene_test(Delta_13_C ~ Species)
+
+# Tukey HSD ve Games-Howell
+TukeyHSD(aov(Culmen_Length_mm ~ Species, data = df))
+games_howell_test(df, Body_Mass_g ~ Species)
+
+# 5. Iki Yonlu MANOVA (Species * Sex)
+manova_iki <- manova(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                           Body_Mass_g, Delta_15_N, Delta_13_C) ~ Species * Sex, data = df)
+summary(manova_iki, test = "Wilks")
+summary.aov(manova_iki)
+
+# Etkilesim (Profil) Grafigi
+interaction.plot(df$Species, df$Sex, df$Body_Mass_g,
+                 col = c("red", "blue"), lwd = 2, type = "b", pch = c(16, 17),
+                 xlab = "Penguen Türü (Species)", ylab = "Ortalama Vücut Kütlesi (g)",
+                 trace.label = "Cinsiyet (Sex)", main = "Species * Sex Etkileşim Grafiği (Vücut Kütlesi)")
+```
+# 3. Temel Bileşenler Analizi (PCA) ve Faktör Analizi
+
+```{r pca_faktor_analizi, message=FALSE, warning=FALSE}
+if (!require("psych")) install.packages("psych")
+if (!require("factoextra")) install.packages("factoextra")
+
+library(psych)
+library(factoextra)
+
+nicel_df <- df[, 4:9]
+
+# 1. KMO ve Bartlett Kuresellik Testi
+KMO(nicel_df)
+cortest.bartlett(cor(nicel_df), n = nrow(nicel_df))
+
+# 2. Temel Bilesenler Analizi (PCA - Standardize edilmis veri uzerinden)
+pca_model <- prcomp(nicel_df, scale. = TRUE)
+summary(pca_model)
+
+# Ozdegerler (Eigenvalues) ve Aciklanan Varyans Tablosu
+get_eigenvalue(pca_model)
+
+# Scree Plot (Yamac Grafigi)
+fviz_eig(pca_model, addlabels = TRUE, ylim = c(0, 65),
+         main = "PCA Scree Plot (Özdeğer ve Açıklanan Varyans Yüzdeleri)")
+
+# PCA Yukleri (Ozvektorler - Denklem kurmak icin)
+round(pca_model$rotation[, 1:2], 4)
+
+# Degiskenler ve Turlere Gore Biplot Grafigi
+fviz_pca_biplot(pca_model, habillage = df$Species, addEllipses = TRUE,
+                repel = TRUE, title = "PCA Biplot (Değişkenler ve Penguen Türleri)")
+
+# 3. Faktor Analizi (Varimax Rotasyonlu)
+fa_model <- principal(nicel_df, nfactors = 2, rotate = "varimax")
+fa_model
+
+# Faktor Yukleri Yol Diyagrami
+fa.diagram(fa_model, main = "Varimax Rotasyonlu Faktör Analizi Diyagramı")
+```
+
+## 3. Temel Bileşenler Analizi (PCA) ve Faktör Analizi
+
+```{r pca_faktor_analizi_2, message=FALSE, warning=FALSE}
+if (!require("psych")) install.packages("psych")
+if (!require("factoextra")) install.packages("factoextra")
+
+library(psych)
+library(factoextra)
+
+nicel_df <- df[, 4:9]
+
+# 1. KMO ve Bartlett Kuresellik Testi
+KMO(nicel_df)
+cortest.bartlett(cor(nicel_df), n = nrow(nicel_df))
+
+# 2. Temel Bilesenler Analizi (PCA - Standardize edilmis veri uzerinden)
+pca_model <- prcomp(nicel_df, scale. = TRUE)
+summary(pca_model)
+
+# Ozdegerler (Eigenvalues) ve Aciklanan Varyans Tablosu
+get_eigenvalue(pca_model)
+
+# Scree Plot (Yamac Grafigi)
+fviz_eig(pca_model, addlabels = TRUE, ylim = c(0, 65),
+         main = "PCA Scree Plot (Özdeğer ve Açıklanan Varyans Yüzdeleri)")
+
+# PCA Yukleri (Ozvektorler - Denklem kurmak icin)
+round(pca_model$rotation[, 1:2], 4)
+
+# Degiskenler ve Turlere Gore Biplot Grafigi
+fviz_pca_biplot(pca_model, habillage = df$Species, addEllipses = TRUE,
+                repel = TRUE, title = "PCA Biplot (Değişkenler ve Penguen Türleri)")
+
+# 3. Faktor Analizi (Varimax Rotasyonlu)
+fa_model <- principal(nicel_df, nfactors = 2, rotate = "varimax")
+fa_model
+
+# Faktor Yukleri Yol Diyagrami (Ornek odevdeki fa.diagram grafigi)
+fa.diagram(fa_model, main = "Varimax Rotasyonlu Faktör Analizi Diyagramı")
+```
+
+## 4. Diskriminant Analizi
+
+```{r diskriminant_analizi, message=FALSE, warning=FALSE}
+if (!require("MASS")) install.packages("MASS")
+if (!require("klaR")) install.packages("klaR")
+
+library(MASS)
+library(klaR)
+
+# 1. Lineer Diskriminant Analizi (LDA - Species uzerinden)
+lda_model <- lda(Species ~ Culmen_Length_mm + Culmen_Depth_mm + Flipper_Length_mm + 
+                   Body_Mass_g + Delta_15_N + Delta_13_C, data = df)
+lda_model
+
+# 2. Nispi Sans Kriteri (p1^2 + p2^2 + p3^2)
+nispi_sans <- sum(lda_model$prior^2)
+cat("Nispi Sans Kriteri (C_pro):", round(nispi_sans, 4), "\n")
+
+# 3. Wilks' Lambda ve Kanonik Korelasyon Testleri (MANOVA uzerinden)
+manova_disc <- manova(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                            Body_Mass_g, Delta_15_N, Delta_13_C) ~ Species, data = df)
+summary(manova_disc, test = "Wilks")
+
+# 4. Siniflandirma Basarisi (Confusion Matrix & Dogru Atama Orani)
+lda_tahmin <- predict(lda_model)
+karisiklik_matrisi <- table(Gercek = df$Species, Tahmin = lda_tahmin$class)
+karisiklik_matrisi
+
+dogru_atama <- sum(diag(karisiklik_matrisi)) / sum(karisiklik_matrisi)
+cat("Genel Dogru Siniflandirma Orani:", round(dogru_atama * 100, 2), "%\n")
+
+# 5. Stepwise Degisken Secimi (En ayirt edici degiskenler)
+step_lda <- greedy.wilks(Species ~ Culmen_Length_mm + Culmen_Depth_mm + Flipper_Length_mm + 
+                           Body_Mass_g + Delta_15_N + Delta_13_C, data = df)
+step_lda
+
+# 6. Diskriminant Fonksiyonlari Grup Ayirim Grafigi (LD1 vs LD2)
+lda_df <- data.frame(Species = df$Species, lda_tahmin$x)
+ggplot(lda_df, aes(x = LD1, y = LD2, color = Species, shape = Species)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  stat_ellipse(level = 0.95) +
+  theme_minimal() +
+  labs(title = "Diskriminant Fonksiyonlarına Göre Penguen Türlerinin Ayrışımı (LD1 vs LD2)",
+       x = "1. Diskriminant Fonksiyonu (LD1)", y = "2. Diskriminant Fonksiyonu (LD2)")
+```
+## 5. Lojistik Regresyon Analizi
+
+```{r lojistik_regresyon, message=FALSE, warning=FALSE}
+if (!require("ResourceSelection")) install.packages("ResourceSelection")
+if (!require("pROC")) install.packages("pROC")
+
+library(ResourceSelection)
+library(pROC)
+
+# Bagimli degisken: Sex (FEMALE = 0, MALE = 1)
+df$Sex_bin <- ifelse(df$Sex == "MALE", 1, 0)
+
+# Step 0 (Sadece sabit terimli bos model) vs Step 1 (Tam model)
+logit_null <- glm(Sex_bin ~ 1, data = df, family = binomial(link = "logit"))
+logit_model <- glm(Sex_bin ~ Culmen_Length_mm + Culmen_Depth_mm + Flipper_Length_mm + 
+                     Body_Mass_g + Delta_15_N + Delta_13_C, 
+                   data = df, family = binomial(link = "logit"))
+
+summary(logit_model)
+
+# Omnibus Test (Model Ki-Kare Anlamliligi & -2 Log Likelihood)
+ll_null <- as.numeric(logLik(logit_null))
+ll_model <- as.numeric(logLik(logit_model))
+chi_sq <- 2 * (ll_model - ll_null)
+p_omnibus <- 1 - pchisq(chi_sq, df = 6)
+
+cat("-2 Log Likelihood (Step 0):", round(-2 * ll_null, 3), "\n")
+cat("-2 Log Likelihood (Step 1):", round(-2 * ll_model, 3), "\n")
+cat("Omnibus Ki-Kare:", round(chi_sq, 3), "df = 6, p-degeri:", p_omnibus, "\n")
+
+# Cox & Snell R2 ve Nagelkerke R2
+n <- nrow(df)
+cox_snell <- 1 - exp((2 * (ll_null - ll_model)) / n)
+nagelkerke <- cox_snell / (1 - exp((2 * ll_null) / n))
+cat("Cox & Snell R2:", round(cox_snell, 4), "\n")
+cat("Nagelkerke R2:", round(nagelkerke, 4), "\n")
+
+# Odds Ratios - Exp(B) ve %95 Guven Araliklari
+exp_tablo <- exp(cbind(Odds_Ratio = coef(logit_model), confint.default(logit_model)))
+round(exp_tablo, 4)
+
+# Hosmer-Lemeshow Uyum Iyiliği Testi
+hl_test <- hoslem.test(df$Sex_bin, fitted(logit_model), g = 10)
+hl_test
+
+# Siniflandirma Tablosu (Cut-off = 0.50)
+olasiliklar <- predict(logit_model, type = "response")
+tahmin_sinif <- ifelse(olasiliklar >= 0.5, 1, 0)
+logit_cm <- table(Gercek = df$Sex_bin, Tahmin = tahmin_sinif)
+logit_cm
+
+cat("Lojistik Regresyon Dogru Atama Orani:", round(sum(diag(logit_cm)) / n * 100, 2), "%\n")
+
+# ROC Egrisi ve AUC Degeri
+roc_obj <- roc(df$Sex_bin, olasiliklar)
+cat("AUC Degeri:", round(auc(roc_obj), 4), "\n")
+plot(roc_obj, col = "darkblue", lwd = 2, main = "Lojistik Regresyon ROC Eğrisi (Sex)")
+```
+## 6. Kümeleme Analizi (Hiyerarşik Kümeleme ve K-Means)
+
+```{r kumeleme_analizi, message=FALSE, warning=FALSE}
+if (!require("cluster")) install.packages("cluster")
+
+library(cluster)
+library(factoextra)
+
+# Olcek farklarini gidermek icin standardize edilmis (Z-skor) nicel matris
+nicel_scaled <- scale(df[, 4:9])
+
+# 1. Hiyerarsik Kumeleme Metotlarinin Karsilastirilmasi (Agglomerative Coefficient)
+metotlar <- c("single", "complete", "average", "ward")
+ac_degerleri <- sapply(metotlar, function(m) agnes(nicel_scaled, method = m)$ac)
+round(ac_degerleri, 4)
+
+# En yuksek yapi kalitesini veren Ward.D2 ile Hiyerarsik Kumeleme
+hc_ward <- hclust(dist(nicel_scaled, method = "euclidean"), method = "ward.D2")
+
+# Optimal Kume Sayisi Grafikleri (Elbow / WSS ve Silhouette)
+fviz_nbclust(nicel_scaled, kmeans, method = "wss") +
+  labs(title = "Optimal Küme Sayısı - Elbow (WSS) Yöntemi")
+
+fviz_nbclust(nicel_scaled, kmeans, method = "silhouette") +
+  labs(title = "Optimal Küme Sayısı - Ortalama Silhouette Yöntemi")
+
+# Cluster Dendrogram (3 Kumeye Bolunmus)
+fviz_dend(hc_ward, k = 3, cex = 0.5, k_colors = c("#E41A1C", "#377EB8", "#4DAF4A"),
+          color_labels_by_k = TRUE, rect = TRUE,
+          main = "Hiyerarşik Kümeleme Dendrogramı (Ward.D2, k = 3)")
+
+# 2. K-Means Kumeleme (k = 3)
+set.seed(42)
+km_model <- kmeans(nicel_scaled, centers = 3, nstart = 25)
+
+# Kumelerin eleman sayilari
+table(Kume = km_model$cluster)
+
+# Kume merkezlerinin orijinal birimler uzerinden ortalamalari (Kumeleri isimlendirmek icin)
+df$Kume <- as.factor(km_model$cluster)
+kume_ortalamalari <- aggregate(df[, 4:9], by = list(Kume = df$Kume), FUN = mean)
+kume_ortalamalari
+
+# Kumeler ile gercek penguen turlerinin capraz tablosu
+table(Kume = df$Kume, Gercek_Tur = df$Species)
+
+# Kumelere Gore Tek Yonlu ANOVA Testleri (Degiskenlerin kumelemedeki anlamliligi)
+summary(aov(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                  Body_Mass_g, Delta_15_N, Delta_13_C) ~ Kume, data = df))
+
+# 2D Kumeleme Grafigi (Cluster Plot)
+fviz_cluster(km_model, data = nicel_scaled, palette = c("#E41A1C", "#377EB8", "#4DAF4A"),
+             geom = "point", ellipse.type = "convex", ggtheme = theme_minimal(),
+             main = "K-Means Kümeleme Çözümü (2D Cluster Plot, k = 3)")
+```
+```{r}
+library(car)
+library(heplots)
+library(emmeans)
+
+# 1. İki Yönlü MANOVA: Tip III Sum of Squares ve Pillai's Trace + Kısmi Eta Kare
+options(contrasts = c("contr.sum", "contr.poly"))
+model_manova2 <- lm(cbind(Culmen_Length_mm, Culmen_Depth_mm, Flipper_Length_mm, 
+                          Body_Mass_g, Delta_15_N, Delta_13_C) ~ Species * Sex, data = df)
+
+Manova(model_manova2, type = 3, test = "Pillai")
+etasq(model_manova2, test = "Pillai", type = 3)
+
+# 2. Bonferroni Düzeltmeli Between-Subjects Effects (alfa = 0.05 / 6 = 0.0083)
+bagimli <- c("Culmen_Length_mm", "Culmen_Depth_mm", "Flipper_Length_mm", 
+             "Body_Mass_g", "Delta_15_N", "Delta_13_C")
+alfa_bonf <- 0.05 / length(bagimli)
+cat("\nBonferroni Düzeltmeli Alfa:", round(alfa_bonf, 4), "\n")
+
+for (v in bagimli) {
+  cat("\n--- Between-Subjects:", v, "---\n")
+  m <- lm(as.formula(paste(v, "~ Species * Sex")), data = df)
+  print(Anova(m, type = 3))
+}
+
+# 3. Simple Effects (Basit Etkiler - Etkileşim anlamlı olduğu için)
+for (v in bagimli) {
+  cat("\n=== SIMPLE EFFECTS:", v, "===\n")
+  m <- lm(as.formula(paste(v, "~ Species * Sex")), data = df)
+  print(joint_tests(m, by = "Species"))
+  print(joint_tests(m, by = "Sex"))
+}
+
+```
